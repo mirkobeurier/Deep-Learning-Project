@@ -9,3 +9,4 @@ pandas
 jiwer
 matplotlib
 gradio
+pytest
