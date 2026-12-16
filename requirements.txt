@@ -1,0 +1,11 @@
+torch
+transformers>=4.45
+datasets
+accelerate
+scikit-learn
+numpy
+scipy
+pandas
+jiwer
+matplotlib
+gradio

@@ -1,0 +1,24 @@
+# Environnements
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+
+# Jeu de base : téléchargé par src/get_base.py, jamais versionné
+data/base/
+
+# Gros fichiers : sur Google Drive ou Git LFS, référencés dans le README
+data/team/audio/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+outputs/transformer/checkpoint-*/
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+wandb/
+runs/
