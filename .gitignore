@@ -22,3 +22,6 @@ outputs/transformer/checkpoint-*/
 *.ckpt
 wandb/
 runs/
+
+# Jeux enrichis : contiennent le jeu de base, regénérés par src/inject_errors.py (graine fixée)
+data/enriched/*.jsonl
