@@ -3,171 +3,109 @@
 Lit data/base/{train,val}.jsonl, fabrique des paires modifiées à partir des paires CORRECT, et écrit
 data/enriched/{train,val}.jsonl (base + paires modifiées) et outputs/reports/generator_report.md.
 
-Version 1 : un seul type d'erreur, un chiffre changé dans un NIVEAU ("three four zero" -> "three eight
-zero"), de préférence par un chiffre qui se ressemble à l'oreille.
+    python src/inject_errors.py              # V1 : un chiffre changé dans un NIVEAU (défaut)
+    python src/inject_errors.py --version 2  # tous les types d'erreurs de src/error_types.py
 
-Règles du sujet appliquées (section 5.1) :
-  1. seul le collationnement est modifié, jamais la clairance ;
-  2. la même modification est faite dans la référence ET dans Whisper ; si Whisper n'a pas écrit la
-     valeur (ou l'a écrite de façon ambiguë), la paire est laissée de côté ;
-  3. la valeur est réécrite dans le format de Whisper pour cette transcription (chiffres "340",
-     chiffres avec tirets "3-4-0" ou mots "three four zero", casse conservée) ;
-  4. valeurs plausibles : niveaux de vol par pas de 10, entre FL010 et FL460 ;
-  5. parent_pair_id et split de la paire d'origine conservés ;
-  6. rien n'est injecté dans le test.
+Chaque type d'erreur tire ses nombres aléatoires avec une graine propre à (graine, paire, type) : ajouter
+un type ne change pas les erreurs des autres. Les paires de la V1 restent donc les mêmes en V2, ce qui
+permet de comparer « entraîné sur V1 » et « entraîné sur V2 ».
 
-Usage : python src/inject_errors.py [--seed 13]
+Règles du sujet appliquées (section 5.1) : seul le collationnement est modifié, à l'identique en
+référence et en Whisper et au format de Whisper ; paire laissée de côté si Whisper n'a pas écrit la
+valeur ; valeurs plausibles ; parent_pair_id et split conservés ; au plus 5 variantes par paire
+d'origine ; rien n'est injecté dans le test.
 """
 import argparse
+import hashlib
 import json
 import random
-import re
 from collections import Counter
 from pathlib import Path
 
-from normalize import DIGITS, extract_elements, normalize
+from error_types import V2_TYPES
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ROOT / "data" / "base"
 OUT = ROOT / "data" / "enriched"
 REPORT = ROOT / "outputs" / "reports" / "generator_report.md"
 
-# Chiffres qui se confondent à l'oreille (radio), du plus au moins probable.
-CONFUSABLE = {
-    "zero": ["four", "eight"], "one": ["nine", "seven"], "two": ["three", "seven"],
-    "three": ["two", "eight"], "four": ["zero", "five"], "five": ["nine", "four"],
-    "six": ["seven", "eight"], "seven": ["one", "six"], "eight": ["three", "six"],
-    "nine": ["five", "one"],
+MAX_PER_PARENT = 5
+TARGET = {"CORRECT": 0.5, "INCOMPLET": 0.2, "ERREUR": 0.3}      # section 5.2
+RARE = {"QNH", "TRANSPONDEUR", "ROUTE", "CAP", "VITESSE", "INDICATIF"}
+
+# Version -> {type d'erreur: éléments autorisés (None = tous)}
+VERSIONS = {
+    1: {"chiffre_change": {"NIVEAU"}},
+    2: {t: None for t in V2_TYPES},
 }
-WORD_DIGIT = {w: str(i) for i, w in enumerate(DIGITS)} | {"niner": "9", "tree": "3", "fife": "5", "fower": "4"}
-_WORD_RE = "|".join(WORD_DIGIT)
-_WORD_RUN = re.compile(rf"\b(?:{_WORD_RE})(?:[\s,-]+(?:{_WORD_RE}))*\b", re.IGNORECASE)
-_NUM_RUN = re.compile(r"(?<![\d.])\d+(?:-\d+)*(?![\d.])")
 
 
-# ---------------------------------------------------------------------------------------------
-# Repérer une valeur dans un texte brut, dans son propre format
-# ---------------------------------------------------------------------------------------------
-
-def find_value(text, digits):
-    """Occurrences de la suite de chiffres `digits` (ex. "340") dans `text`, au format du texte.
-
-    Renvoie une liste de (start, end, kind) où kind vaut "num" (chiffres, éventuellement avec tirets)
-    ou "word" (chiffres en toutes lettres). Seules les suites EXACTEMENT égales comptent : "290" dans
-    "290127125" n'est pas retenu, car on ne saurait pas où s'arrête la valeur.
-    """
-    hits = []
-    for m in _NUM_RUN.finditer(text):
-        if m.group(0).replace("-", "") == digits:
-            hits.append((m.start(), m.end(), "num"))
-    for m in _WORD_RUN.finditer(text):
-        words = re.findall(_WORD_RE, m.group(0), flags=re.IGNORECASE)
-        if "".join(WORD_DIGIT[w.lower()] for w in words) == digits:
-            hits.append((m.start(), m.end(), "word"))
-    return hits
+def rng_for(seed, *keys):
+    h = hashlib.sha256("|".join(map(str, (seed, *keys))).encode()).hexdigest()
+    return random.Random(int(h[:16], 16))
 
 
-def find_value_after_level(text, digits):
-    """Repli pour la référence : "level two nine zero one two seven..." (niveau collé à une fréquence).
-    On accepte la suite qui commence par la valeur juste après "level"."""
-    words = " ".join(DIGITS[int(c)] for c in digits)
-    m = re.search(rf"\blevel ({words})\b", text)
-    return [(m.start(1), m.end(1), "word")] if m else []
-
-
-def replace_digit(span_text, kind, pos, new_digit):
-    """Remplace le pos-ième chiffre de span_text par new_digit (mot), en gardant le format."""
-    if kind == "num":
-        idx = [i for i, c in enumerate(span_text) if c.isdigit()][pos]
-        return span_text[:idx] + str(DIGITS.index(new_digit)) + span_text[idx + 1:]
-    ms = list(re.finditer(_WORD_RE, span_text, flags=re.IGNORECASE))
-    m = ms[pos]
-    old = m.group(0)
-    new = new_digit.upper() if old.isupper() else new_digit.capitalize() if old[0].isupper() else new_digit
-    return span_text[:m.start()] + new + span_text[m.end():]
-
-
-# ---------------------------------------------------------------------------------------------
-# Type d'erreur v1 : chiffre changé dans un niveau
-# ---------------------------------------------------------------------------------------------
-
-def plausible_level(digits):
-    """Niveau de vol plausible : 2 ou 3 chiffres, finit par 0, entre FL010 et FL460."""
-    return len(digits) in (2, 3) and digits.endswith("0") and 10 <= int(digits) <= 460
-
-
-def digit_changed_level(row, rng):
-    """Renvoie la paire modifiée (dict) ou None si la paire ne s'y prête pas."""
-    levels = extract_elements(normalize(row["clearance_ref"])).get("NIVEAU", [])
-    rng.shuffle(levels)
-    for value in levels:
-        digits = "".join(str(DIGITS.index(w)) for w in value.split())
-        if not plausible_level(digits):
-            continue                                   # altitudes en pieds : pas en v1
-        ref_hits = find_value(row["readback_ref"], digits) or find_value_after_level(row["readback_ref"], digits)
-        wh_hits = find_value(row["readback_whisper"], digits)
-        if len(ref_hits) != 1 or len(wh_hits) != 1:
-            continue                                   # absente ou ambiguë : on laisse de côté
-        # Le dernier chiffre d'un niveau est toujours 0 : on change un des autres, au hasard.
-        positions = list(range(len(digits) - 1))
-        rng.shuffle(positions)
-        for pos in positions:
-            old = DIGITS[int(digits[pos])]
-            for new in CONFUSABLE[old]:
-                new_digits = digits[:pos] + str(DIGITS.index(new)) + digits[pos + 1:]
-                if new_digits[0] != "0" and plausible_level(new_digits):
-                    break
-            else:
-                continue
-            out = dict(row)
-            for field, (s, e, kind) in (("readback_ref", ref_hits[0]), ("readback_whisper", wh_hits[0])):
-                t = row[field]
-                out[field] = t[:s] + replace_digit(t[s:e], kind, pos, new) + t[e:]
-            out["_change"] = (value, " ".join(DIGITS[int(c)] for c in new_digits))
-            return out
-    return None
-
-
-GENERATORS = {"chiffre_change": (digit_changed_level, "ERREUR", ["NIVEAU"])}
-
-
-def build(rows, rng):
-    injected, stats = [], Counter()
+def build(rows, types, seed):
+    """Renvoie la liste des (paire modifiée, paire d'origine, description)."""
+    injected = []
     for row in rows:
         if row["status"] != "CORRECT" or row["source"] != "corpus":
             continue
-        for k, (error_type, (fn, status, elements)) in enumerate(GENERATORS.items(), 1):
-            mod = fn(row, rng)
-            if mod is None:
-                continue
-            change = mod.pop("_change")
-            mod.update(pair_id=f"{row['pair_id']}_e{k}", parent_pair_id=row["pair_id"], split=row["split"],
-                       source="student_injected", status=status, elements=elements, error_type=error_type)
-            injected.append((mod, row, change))
-            for el in elements:
-                stats[(error_type, el)] += 1
-    return injected, stats
+        mods = []
+        for error_type, allowed in types.items():
+            found = V2_TYPES[error_type](row, rng_for(seed, row["pair_id"], error_type))
+            found = [m for m in found if allowed is None or set(m["elements"]) <= allowed]
+            mods += found[:1] if allowed is not None else found
+        rng_for(seed, row["pair_id"], "max").shuffle(mods)
+        for k, m in enumerate(sorted(mods[:MAX_PER_PARENT], key=lambda m: m["error_type"]), 1):
+            out = dict(row)
+            out.update(pair_id=f"{row['pair_id']}_e{k}", parent_pair_id=row["pair_id"], split=row["split"],
+                       source="student_injected", readback_ref=m["readback_ref"],
+                       readback_whisper=m["readback_whisper"], status=m["status"], elements=m["elements"],
+                       error_type=m["error_type"])
+            injected.append((out, row, m["desc"]))
+    return injected
 
 
-def write_report(per_split, base_counts, rng):
+def balance(injected, base_rows, seed):
+    """Sous-échantillonne si un statut dépasse la répartition visée (50/20/30). Garde d'abord les
+    paires des éléments rares."""
+    n_correct = sum(r["status"] == "CORRECT" for r in base_rows)
+    total = n_correct / TARGET["CORRECT"]
+    keep = []
+    for status in ("CORRECT", "INCOMPLET", "ERREUR"):
+        cands = [x for x in injected if x[0]["status"] == status]
+        have = sum(r["status"] == status for r in base_rows)
+        need = max(0, round(total * TARGET[status]) - have) if status != "CORRECT" else len(cands)
+        rng_for(seed, "balance", status).shuffle(cands)
+        cands.sort(key=lambda x: not (set(x[0]["elements"]) & RARE))
+        keep += cands[:need]
+    order = {id(x[0]): i for i, x in enumerate(injected)}
+    return sorted(keep, key=lambda x: order[id(x[0])])
+
+
+def write_report(per_split, base_status, version, seed):
     lines = ["# Rapport du générateur d'erreurs", "",
-             "Généré par `src/inject_errors.py`. Paires modifiées par split, type d'erreur et élément.", "",
+             f"Généré par `src/inject_errors.py --version {version}` (graine {seed}). "
+             "Paires modifiées par split, type d'erreur et élément.", "",
              "| Split | Type d'erreur | Élément | Paires |", "|---|---|---|---|"]
-    for split, (inj, stats) in per_split.items():
+    for split, inj in per_split.items():
+        stats = Counter((m["error_type"], el or "—") for m, _, _ in inj for el in (m["elements"] or [None]))
         for (t, el), n in sorted(stats.items()):
             lines.append(f"| {split} | {t} | {el} | {n} |")
     lines += ["", "## Répartition des statuts après enrichissement", "",
               "| Split | CORRECT | INCOMPLET | ERREUR | Total |", "|---|---|---|---|---|"]
-    for split, (inj, _) in per_split.items():
-        c = Counter(base_counts[split])
+    for split, inj in per_split.items():
+        c = Counter(base_status[split])
         c.update(m["status"] for m, _, _ in inj)
         tot = sum(c.values())
         lines.append(f"| {split} | " + " | ".join(f"{c[s]} ({c[s] / tot:.0%})" for s in
                                                     ("CORRECT", "INCOMPLET", "ERREUR")) + f" | {tot} |")
     lines += ["", "## Échantillon à relire (20 paires du train)", ""]
-    sample = rng.sample(per_split["train"][0], min(20, len(per_split["train"][0])))
-    for mod, orig, (old, new) in sample:
-        lines += [f"**{mod['pair_id']}** · {old} → {new}", "",
+    pool = per_split["train"]
+    sample = rng_for(seed, "report").sample(pool, min(20, len(pool)))
+    for mod, orig, desc in sample:
+        lines += [f"**{mod['pair_id']}** · {mod['error_type']} · {desc} · {mod['status']} {mod['elements']}", "",
                   f"- clairance (réf.) : `{orig['clearance_ref']}`",
                   f"- clairance (Whisper) : `{orig['clearance_whisper']}`",
                   f"- collationnement réf. : `{orig['readback_ref']}` → `{mod['readback_ref']}`",
@@ -179,20 +117,23 @@ def write_report(per_split, base_counts, rng):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--seed", type=int, default=13)
+    ap.add_argument("--version", type=int, default=1, choices=sorted(VERSIONS))
     args = ap.parse_args()
-    rng = random.Random(args.seed)
+    types = VERSIONS[args.version]
     OUT.mkdir(parents=True, exist_ok=True)
-    per_split, base_counts = {}, {}
+    per_split, base_status = {}, {}
     for split in ("train", "val"):                     # jamais le test
         rows = [json.loads(line) for line in open(BASE / f"{split}.jsonl", encoding="utf-8")]
-        base_counts[split] = [r["status"] for r in rows]
-        injected, stats = build(rows, rng)
-        per_split[split] = (injected, stats)
+        base_status[split] = [r["status"] for r in rows]
+        injected = build(rows, types, args.seed)
+        if args.version >= 2:
+            injected = balance(injected, rows, args.seed)
+        per_split[split] = injected
         with open(OUT / f"{split}.jsonl", "w", encoding="utf-8") as f:
             for r in rows + [m for m, _, _ in injected]:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
         print(f"{split} : {len(rows)} paires de base + {len(injected)} modifiées -> {OUT / f'{split}.jsonl'}")
-    write_report(per_split, base_counts, rng)
+    write_report(per_split, base_status, args.version, args.seed)
     print(f"rapport : {REPORT}")
 
 
